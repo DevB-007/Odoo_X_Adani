@@ -1,0 +1,412 @@
+# GearGuard - The Ultimate Maintenance Tracker
+# Complete Odoo Module Implementation
+
+## Models (models/gearguard.py)
+
+from odoo import models, fields, api, _
+from odoo.exceptions import ValidationError
+from datetime import datetime, timedelta
+import pytz
+
+class MaintenanceTeam(models.Model):
+    _name = 'maintenance.team'
+    _description = 'Maintenance Team'
+
+    name = fields.Char('Team Name', required=True)
+    member_ids = fields.Many2many('res.users', string='Team Members')
+    active = fields.Boolean(default=True)
+
+class Equipment(models.Model):
+    _name = 'maintenance.equipment'
+    _description = 'Equipment'
+
+    name = fields.Char('Equipment Name', required=True)
+    serial_number = fields.Char('Serial Number')
+    purchase_date = fields.Date('Purchase Date')
+    warranty_until = fields.Date('Warranty Until')
+    location = fields.Char('Location')
+    department = fields.Char('Department')
+    assigned_to = fields.Many2one('res.users', 'Assigned To')
+    maintenance_team_id = fields.Many2one('maintenance.team', 'Maintenance Team', required=True)
+    active = fields.Boolean(default=True)
+    state = fields.Selection([
+        ('active', 'Active'),
+        ('scrap', 'Scrap')
+    ], default='active')
+    
+    maintenance_count = fields.Integer(compute='_compute_maintenance_count')
+    
+    @api.depends('equipment_request_ids')
+    def _compute_maintenance_count(self):
+        for record in self:
+            record.maintenance_count = self.env['maintenance.request'].search_count([
+                ('equipment_id', '=', record.id),
+                ('state', 'in', ['new', 'in_progress'])
+            ])
+
+    def action_view_maintenance(self):
+        return {
+            'name': _('Maintenance Requests'),
+            'type': 'ir.actions.act_window',
+            'res_model': 'maintenance.request',
+            'view_mode': 'kanban,tree,form',
+            'domain': [('equipment_id', '=', self.id)],
+            'context': {'default_equipment_id': self.id}
+        }
+
+class MaintenanceRequest(models.Model):
+    _name = 'maintenance.request'
+    _description = 'Maintenance Request'
+    _order = 'id desc'
+    _inherit = ['mail.thread', 'mail.activity.mixin']
+
+    name = fields.Char('Subject', required=True)
+    equipment_id = fields.Many2one('maintenance.equipment', 'Equipment', required=True)
+    request_type = fields.Selection([
+        ('corrective', 'Corrective (Breakdown)'),
+        ('preventive', 'Preventive (Routine)')
+    ], 'Request Type', required=True, default='corrective')
+    
+    team_id = fields.Many2one('maintenance.team', 'Maintenance Team', required=True)
+    technician_id = fields.Many2one('res.users', 'Assigned Technician')
+    scheduled_date = fields.Datetime('Scheduled Date')
+    duration = fields.Float('Duration (Hours)')
+    description = fields.Text('Description')
+    
+    state = fields.Selection([
+        ('new', 'New'),
+        ('in_progress', 'In Progress'),
+        ('repaired', 'Repaired'),
+        ('scrap', 'Scrap')
+    ], 'Status', default='new', tracking=True)
+    
+    is_overdue = fields.Boolean('Overdue', compute='_compute_is_overdue')
+    color = fields.Integer('Color Index')
+
+    @api.depends('scheduled_date', 'state')
+    def _compute_is_overdue(self):
+        now = datetime.now()
+        for record in self:
+            if record.state in ['new', 'in_progress'] and record.scheduled_date:
+                record.is_overdue = record.scheduled_date < now
+            else:
+                record.is_overdue = False
+
+    @api.onchange('equipment_id')
+    def _onchange_equipment(self):
+        if self.equipment_id:
+            self.team_id = self.equipment_id.maintenance_team_id
+        else:
+            self.team_id = False
+
+    def action_assign(self):
+        self.state = 'in_progress'
+        if not self.technician_id:
+            self.technician_id = self.env.user
+
+    def action_complete(self):
+        self.state = 'repaired'
+
+    def action_scrap(self):
+        self.state = 'scrap'
+        if self.equipment_id:
+            self.equipment_id.state = 'scrap'
+
+    @api.model
+    def create(self, vals):
+        if vals.get('name', 'New') == 'New':
+            vals['name'] = self.env['ir.sequence'].next_by_code('maintenance.request') or 'New'
+        return super().create(vals)
+
+class ResUsers(models.Model):
+    _inherit = 'res.users'
+
+    team_ids = fields.Many2many('maintenance.team', relation='maintenance_team_user_rel', 
+                               column1='user_id', column2='team_id', string='Maintenance Teams')
+
+## Views (views/gearguard_views.xml)
+
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <!-- Equipment Form View -->
+    <record id="view_equipment_form" model="ir.ui.view">
+        <field name="name">maintenance.equipment.form</field>
+        <field name="model">maintenance.equipment</field>
+        <field name="arch" type="xml">
+            <form string="Equipment">
+                <sheet>
+                    <group>
+                        <group>
+                            <field name="name"/>
+                            <field name="serial_number"/>
+                            <field name="purchase_date"/>
+                            <field name="warranty_until"/>
+                        </group>
+                        <group>
+                            <field name="department"/>
+                            <field name="assigned_to"/>
+                            <field name="location"/>
+                            <field name="maintenance_team_id"/>
+                        </group>
+                    </group>
+                    <div class="oe_button_box" name="button_box">
+                        <button name="action_view_maintenance" 
+                                type="object" 
+                                class="oe_stat_button"
+                                icon="fa-wrench">
+                            <field name="maintenance_count" widget="statinfo" string="Maintenance"/>
+                        </button>
+                    </div>
+                </sheet>
+            </form>
+        </field>
+    </record>
+
+    <!-- Equipment Tree View -->
+    <record id="view_equipment_tree" model="ir.ui.view">
+        <field name="name">maintenance.equipment.tree</field>
+        <field name="model">maintenance.equipment</field>
+        <field name="arch" type="xml">
+            <tree string="Equipment">
+                <field name="name"/>
+                <field name="serial_number"/>
+                <field name="department"/>
+                <field name="maintenance_team_id"/>
+                <field name="state"/>
+                <field name="maintenance_count"/>
+            </tree>
+        </field>
+    </record>
+
+    <!-- Maintenance Request Kanban View -->
+    <record id="view_maintenance_request_kanban" model="ir.ui.view">
+        <field name="name">maintenance.request.kanban</field>
+        <field name="model">maintenance.request</field>
+        <field name="arch" type="xml">
+            <kanban default_group_by="state" class="o_kanban_mobile">
+                <field name="state"/>
+                <field name="equipment_id"/>
+                <field name="team_id"/>
+                <field name="technician_id"/>
+                <field name="scheduled_date"/>
+                <field name="is_overdue"/>
+                <field name="color"/>
+                
+                <templates>
+                    <t t-name="kanban-box">
+                        <div class="oe_kanban_card oe_kanban_global_click" t-attf-class="oe_kanban_color_#{record.color.raw_value}">
+                            <div class="oe_kanban_details">
+                                <strong><field name="name"/></strong>
+                                <field name="equipment_id" widget="badge"/>
+                                <br/>
+                                <field name="team_id"/>
+                                <field name="technician_id" widget="badge"/>
+                                <div t-if="record.is_overdue.raw_value">
+                                    <span class="label label-danger">OVERDUE</span>
+                                </div>
+                                <field name="scheduled_date" t-if="record.scheduled_date.raw_value"/>
+                            </div>
+                            <div class="oe_kanban_bottom_right">
+                                <field name="duration"/>
+                            </div>
+                        </div>
+                    </t>
+                </templates>
+            </kanban>
+        </field>
+    </record>
+
+    <!-- Maintenance Request Form View -->
+    <record id="view_maintenance_request_form" model="ir.ui.view">
+        <field name="name">maintenance.request.form</field>
+        <field name="model">maintenance.request</field>
+        <field name="arch" type="xml">
+            <form string="Maintenance Request">
+                <sheet>
+                    <group>
+                        <group>
+                            <field name="name"/>
+                            <field name="request_type"/>
+                            <field name="equipment_id" options="{'no_create': True}"/>
+                            <field name="team_id"/>
+                        </group>
+                        <group>
+                            <field name="technician_id"/>
+                            <field name="scheduled_date"/>
+                            <field name="duration"/>
+                            <field name="state" widget="statusbar" statusbar_visible="new,in_progress,repaired,scrap"/>
+                        </group>
+                    </group>
+                    <notebook>
+                        <page string="Description">
+                            <field name="description"/>
+                        </page>
+                    </notebook>
+                </sheet>
+                <div class="oe_chatter">
+                    <field name="message_follower_ids"/>
+                    <field name="activity_ids"/>
+                    <field name="message_ids"/>
+                </div>
+            </form>
+        </field>
+    </record>
+
+    <!-- Maintenance Request Tree View -->
+    <record id="view_maintenance_request_tree" model="ir.ui.view">
+        <field name="name">maintenance.request.tree</field>
+        <field name="model">maintenance.request</field>
+        <field name="arch" type="xml">
+            <tree string="Maintenance Requests">
+                <field name="name"/>
+                <field name="equipment_id"/>
+                <field name="request_type"/>
+                <field name="team_id"/>
+                <field name="technician_id"/>
+                <field name="scheduled_date"/>
+                <field name="duration"/>
+                <field name="state" widget="badge"/>
+                <field name="is_overdue" widget="boolean_button"/>
+            </tree>
+        </field>
+    </record>
+
+    <!-- Calendar View for Preventive Maintenance -->
+    <record id="view_maintenance_request_calendar" model="ir.ui.view">
+        <field name="name">maintenance.request.calendar</field>
+        <field name="model">maintenance.request</field>
+        <field name="arch" type="xml">
+            <calendar string="Preventive Maintenance Calendar" 
+                      date_start="scheduled_date"
+                      color="team_id"
+                      mode="month"
+                      filters="team_id"
+                      filter_name="team_id">
+                <field name="name"/>
+                <field name="equipment_id"/>
+                <field name="team_id"/>
+            </calendar>
+        </field>
+    </record>
+
+    <!-- Actions -->
+    <record id="action_maintenance_equipment" model="ir.actions.act_window">
+        <field name="name">Equipment</field>
+        <field name="res_model">maintenance.equipment</field>
+        <field name="view_mode">tree,form</field>
+    </record>
+
+    <record id="action_maintenance_team" model="ir.actions.act_window">
+        <field name="name">Maintenance Teams</field>
+        <field name="res_model">maintenance.team</field>
+        <field name="view_mode">tree,form</field>
+    </record>
+
+    <record id="action_maintenance_request" model="ir.actions.act_window">
+        <field name="name">Maintenance Requests</field>
+        <field name="res_model">maintenance.request</field>
+        <field name="view_mode">kanban,tree,form,calendar</field>
+        <field name="context">{'search_default_open': 1}</field>
+        <field name="help" type="html">
+            <p class="o_view_nocontent_smiling_face">
+                Create a new maintenance request to get started!
+            </p>
+        </field>
+    </record>
+
+    <!-- Menu Items -->
+    <menuitem id="menu_maintenance_root" name="GearGuard" sequence="20"/>
+    
+    <menuitem id="menu_maintenance_equipment" 
+              name="Equipment" 
+              parent="menu_maintenance_root" 
+              action="action_maintenance_equipment"
+              sequence="10"/>
+    
+    <menuitem id="menu_maintenance_team" 
+              name="Teams" 
+              parent="menu_maintenance_root" 
+              action="action_maintenance_team"
+              sequence="20"/>
+    
+    <menuitem id="menu_maintenance_requests" 
+              name="Requests" 
+              parent="menu_maintenance_root" 
+              action="action_maintenance_request"
+              sequence="30"/>
+
+</odoo>
+
+## Security (security/ir.model.access.csv)
+
+id,name,model_id:id,group_id:id,perm_read,perm_write,perm_create,perm_unlink
+access_maintenance_team,maintenance.team,model_maintenance_team,,1,1,1,1
+access_maintenance_equipment,maintenance.equipment,model_maintenance_equipment,,1,1,1,1
+access_maintenance_request,maintenance.request,model_maintenance_request,,1,1,1,1
+
+## Data (data/gearguard_data.xml)
+
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <!-- Sequence -->
+    <record id="seq_maintenance_request" model="ir.sequence">
+        <field name="name">Maintenance Request</field>
+        <field name="code">maintenance.request</field>
+        <field name="prefix">REQ/</field>
+        <field name="padding">5</field>
+    </record>
+
+    <!-- Default Teams -->
+    <record id="team_mechanics" model="maintenance.team">
+        <field name="name">Mechanics</field>
+    </record>
+
+    <record id="team_electricians" model="maintenance.team">
+        <field name="name">Electricians</field>
+    </record>
+
+    <record id="team_it_support" model="maintenance.team">
+        <field name="name">IT Support</field>
+    </record>
+</odoo>
+
+## __manifest__.py
+
+{
+    'name': 'GearGuard - The Ultimate Maintenance Tracker',
+    'version': '17.0.1.0.0',
+    'category': 'Maintenance',
+    'summary': 'Complete maintenance management system with Kanban, Calendar, and smart automation',
+    'description': """
+GearGuard - The Ultimate Maintenance Tracker
+============================================
+Complete Odoo module implementing:
+- Equipment tracking
+- Maintenance teams
+- Kanban board with drag-drop
+- Calendar view for preventive maintenance
+- Auto-fill logic
+- Smart buttons with counts
+- Overdue indicators
+- Scrap logic
+    """,
+    'author': 'Your Name',
+    'depends': ['base', 'mail'],
+    'data': [
+        'security/ir.model.access.csv',
+        'views/gearguard_views.xml',
+        'data/gearguard_data.xml',
+    ],
+    'installable': True,
+    'auto_install': False,
+    'application': True,
+}
+
+## __init__.py
+
+from . import models
+
+## models/__init__.py
+
+from . import gearguard
+'''
